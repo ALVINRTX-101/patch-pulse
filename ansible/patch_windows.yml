@@ -1,0 +1,15 @@
+---
+- name: Governed Windows patch remediation
+  hosts: "{{ target_host | default('all') }}"
+  gather_facts: true
+  tasks:
+    - name: Require package metadata
+      ansible.builtin.assert:
+        that:
+          - package_name is defined
+          - fixed_version is defined
+        fail_msg: "package_name and fixed_version are required"
+
+    - name: Document Windows remediation target
+      ansible.builtin.debug:
+        msg: "Patch {{ package_name }} to {{ fixed_version }} using the approved Windows patching mechanism."

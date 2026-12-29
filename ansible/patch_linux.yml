@@ -1,0 +1,28 @@
+---
+- name: Governed Linux patch remediation
+  hosts: "{{ target_host | default('all') }}"
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Validate target package
+      ansible.builtin.assert:
+        that:
+          - package_name is defined
+          - package_name | length > 0
+          - fixed_version is defined
+          - fixed_version | length > 0
+        fail_msg: "package_name and fixed_version are required"
+
+    - name: Patch package to approved version
+      ansible.builtin.package:
+        name: "{{ package_name }}"
+        state: present
+        version: "{{ fixed_version }}"
+      register: patch_result
+
+    - name: Report remediation state
+      ansible.builtin.debug:
+        msg:
+          package: "{{ package_name }}"
+          fixed_version: "{{ fixed_version }}"
+          changed: "{{ patch_result.changed }}"

@@ -1,0 +1,4 @@
+[all]
+# Add approved development hosts here.
+# Example:
+# dev-web-01 ansible_host=192.0.2.10

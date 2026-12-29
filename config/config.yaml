@@ -1,0 +1,29 @@
+governance:
+  tier1:
+    environments:
+      - dev
+      - staging
+    auto_remediate: true
+  tier2:
+    environments:
+      - production
+    require_jira_standard_change: true
+  tier3:
+    critical_asset_classes:
+      - critical-infrastructure
+      - domain-controller
+      - payment-system
+    require_cab: true
+
+severity:
+  tier3:
+    - critical
+  tier2:
+    - high
+  tier1:
+    - medium
+    - low
+
+remediation:
+  default_playbook: ansible/patch_linux.yml
+  verification_timeout_seconds: 300
