@@ -30,6 +30,7 @@ class Settings:
     cab_api_token: str | None
     remediation_api_url: str | None
     remediation_api_token: str | None
+    idempotency_file: str | None = None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -49,10 +50,13 @@ class Settings:
             jira_project_key=os.getenv("JIRA_PROJECT_KEY", "SEC"),
             jira_change_issue_type=os.getenv("JIRA_STANDARD_CHANGE_ISSUE_TYPE", "Change"),
             jira_verify_status_names=frozenset(x.strip() for x in os.getenv(
-                "JIRA_VERIFY_STATUS_NAMES", "Approved,Open,In Progress").split(",") if x.strip()),
+                "JIRA_VERIFY_STATUS_NAMES", "Approved").split(",") if x.strip()),
             cab_required=env_bool("CAB_APPROVAL_REQUIRED", True),
             cab_approval_url=os.getenv("CAB_APPROVAL_URL"),
             cab_api_token=os.getenv("CAB_API_TOKEN"),
+            idempotency_file=os.getenv(
+                "PATCH_PULSE_IDEMPOTENCY_FILE",
+                "./audit/patch-pulse-idempotency.sqlite3"),
             remediation_api_url=os.getenv("REMEDIATION_API_URL"),
             remediation_api_token=os.getenv("REMEDIATION_API_TOKEN"),
         )

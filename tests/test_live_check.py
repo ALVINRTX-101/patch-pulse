@@ -142,8 +142,11 @@ def test_cli_check_localhost_real_http(capsys):
     thread.start()
     try:
         port = server.server_address[1]
+        # SSRF protection: localhost needs explicit --allow-private.
+        assert main(["check", f"http://127.0.0.1:{port}", "--i-own-this",
+                     "--format", "json", "--timeout", "2"]) == 1
         code = main(["check", f"http://127.0.0.1:{port}", "--i-own-this",
-                     "--format", "json", "--timeout", "2"])
+                     "--allow-private", "--format", "json", "--timeout", "2"])
         out = capsys.readouterr().out
         data = json.loads(out)
         assert data["target"]["host"] == "127.0.0.1"

@@ -116,19 +116,45 @@ directly and never decides authorisation itself:
   production disabled by default, playbook/inventory allowlists, shell
   metacharacters in JSON values rejected, argv-list commands only
   (`shell=False`).
-- **Verification** (`app/verification.py`): Ansible exit 0 is not proof;
-  COMPLETED only after verification passes. Failure →
-  VERIFICATION_FAILED → ROLLBACK_REQUIRED.
-- **Rollback plan** (`app/rollback.py`): defined before execution,
-  included in every decision/plan/result.
-- **Idempotency** (`app/idempotency.py`): stable key per remediation;
-  duplicate requests return the first result without re-executing or
-  re-creating a Jira change (key sent as a Jira label).
+- **Jira approval verification** (`app/remediation/jira.py`): a
+  `--jira-approved REF` is verified against the Jira API before Tier 2
+  execution — `PROJECT-123` format + configured project, issue must
+  exist, status must be approved (`JIRA_VERIFY_STATUS_NAMES`, default
+  `Approved` only), and the change must be bound to this vulnerability/
+  asset/package. Fake, unapproved, reused, or unverifiable (no config /
+  API error) references are rejected fail-closed.
+- **Real patch verification** (`app/verification.py`): Ansible exit 0 is
+  not proof. `PackageVersionProbe` queries dpkg (`dpkg-query`) or rpm
+  (`rpm -q`) via an injectable argv runner and compares the installed
+  version with the fixed version; COMPLETED only if installed >= fixed.
+  Failure → VERIFICATION_FAILED → ROLLBACK_REQUIRED.
+- **Rollback** (`app/rollback.py`): plan defined before execution;
+  `RollbackExecutor` recovers by package-manager downgrade
+  (`apt-get install --allow-downgrades pkg=prev` / `dnf downgrade`),
+  dry-run preview by default, argv-only under the execution guard, and
+  refuses to guess without a captured pre-change version
+  (`remediate --previous-version X --execute-rollback` for real runs).
+- **Persistent idempotency** (`app/idempotency.py`): stable key per
+  remediation, claimed before execution and stored in SQLite
+  (`PATCH_PULSE_IDEMPOTENCY_FILE`, default
+  `./audit/patch-pulse-idempotency.sqlite3`), so duplicates after a
+  restart return the first result without re-executing. Dry-run /
+  awaiting-approval outcomes release the claim for a later approved run.
+- **SSRF protection** (`app/live_check.py`): the live checker blocks
+  private/loopback/link-local/reserved/multicast and cloud-metadata
+  destinations — direct, via DNS, or via HTTP redirect — before any
+  request. Own LAN/localhost targets need explicit `--allow-private`.
 - **Tamper-evident audit** (`app/audit/logger.py`): structured JSONL
-  events with `event_id`, UTC timestamp, `correlation_id`, approval refs,
-  recursive secret redaction, and a SHA-256 hash chain
-  (`prev_hash`/`hash`); `verify_chain(path)` detects edits/deletions.
-  Ship the log to protected/remote storage in production.
+  events with `event_id`, monotonic `seq`, UTC timestamp,
+  `correlation_id`, approval refs, recursive secret redaction, and a
+  SHA-256 hash chain (`prev_hash`/`hash`). Appends hold an inter-process
+  file lock and re-read the chain head under it (no concurrent-write
+  forks); `verify_chain(path, expected_events=, expected_head=)` detects
+  edits, deletions, seq gaps/duplicates, and truncation. Ship the log
+  to protected/remote storage in production.
+- **Integration tests** (`tests/test_integration_mock_vm.py`): full
+  governed flow on a disposable mock Linux VM — patch, dpkg-verify,
+  rollback-restore, restart duplicate suppression, audit chain.
 - Retries: transient exceptions and read-only verification only — a
   failed Ansible run is inspected (FAILED), not blindly repeated.
 
@@ -259,11 +285,15 @@ TCP-connect checks to common ports (21, 22, 23, 25, 53, 80, 110, 143,
 ```bash
 # Your own site / IP only:
 python -m app.main check https://example.com --i-own-this
-python -m app.main check 192.168.1.10 --i-own-this --ports
+python -m app.main check 192.168.1.10 --i-own-this --allow-private --ports
 python -m app.main check example.com --i-own-this --format json
 python -m app.main check example.com --i-own-this --format markdown --output check.md
 python -m app.main check example.com --i-own-this --timeout 3
 ```
+
+SSRF protection blocks private/loopback/link-local/metadata targets
+(including via DNS or redirect) unless you pass `--allow-private` for
+your own authorised LAN/localhost target.
 
 Exit code **2** if any medium/high/critical finding (CI-friendly),
 **1** on error or missing authorisation, **0** otherwise. Bare hosts
@@ -288,7 +318,7 @@ tests/development only — never use it for real remediation.
 - Never commit `.env`, API tokens, SSH keys, or credentials.
 - Jira and other credentials are read from environment variables.
 - Tier 1 is restricted to explicitly allowed environments.
-- Tier 2 never executes remediation until the configured Jira gate is satisfied.
+- Tier 2 never executes until the Jira change is verified approved via the API (fake/unapproved IDs rejected).
 - Tier 3 never auto-executes; CAB approval is an external/manual control.
 - Production remediation is disabled by default.
 - Every workflow produces an audit event.

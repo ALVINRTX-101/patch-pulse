@@ -100,10 +100,19 @@ def test_tier2_without_jira_approval_waits(policy):
 
 
 def test_tier2_with_approved_change_authorized(policy):
+    # v2.1 hardening: reference must be verified against Jira.
+    verifier = lambda ref, vuln: {"approved": True, "ref": ref,
+                                  "reasons": ["verified"]}
+    d = authorize_remediation(policy, make(severity="high", environment="staging"),
+                              Settings(), RemediationContext(
+                                  dry_run=False, jira_approval_ref="SEC-9"),
+                              jira_verifier=verifier)
+    assert d.status == AUTHORIZED and d.approval_ref == "SEC-9"
+    # Unverified reference alone no longer authorises.
     d = authorize_remediation(policy, make(severity="high", environment="staging"),
                               Settings(), RemediationContext(
                                   dry_run=False, jira_approval_ref="SEC-9"))
-    assert d.status == AUTHORIZED and d.approval_ref == "SEC-9"
+    assert d.status == AWAITING_APPROVAL
 
 
 def test_tier3_without_cab_waits_and_with_cab_manual_gate(policy):

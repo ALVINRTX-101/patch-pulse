@@ -8,6 +8,13 @@ certificate expiry, robots.txt / security.txt presence, and (only with
 No exploitation, no brute force, no payloads, no crawling: a handful of
 ordinary GET requests and, optionally, bare TCP connects with a short
 timeout. The CLI requires ``--i-own-this`` before running any of this.
+
+SSRF protection (v2.1 hardening): private / loopback / link-local /
+reserved / multicast and cloud-metadata destinations are blocked by
+default, whether given directly, returned by DNS, or reached via an
+HTTP redirect. Checking your own LAN/localhost requires the explicit
+``--allow-private`` opt-in. (DNS-rebinding TOCTOU cannot be fully
+eliminated with urllib; resolution is checked immediately before use.)
 """
 from __future__ import annotations
 
@@ -21,7 +28,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
-USER_AGENT = "PatchPulse/2.0 (+safe authorised check)"
+USER_AGENT = "PatchPulse/2.1 (+safe authorised check)"
 COMMON_PORTS = [21, 22, 23, 25, 53, 80, 110, 143, 443, 445,
                 3306, 3389, 5432, 6379, 8080, 8443, 27017]
 # Open ports that deserve more than an "info" note.
@@ -134,6 +141,67 @@ def parse_target(raw: str) -> Target:
                   url=url, is_ip=is_ip)
 
 
+
+# --- SSRF protection ---------------------------------------------------------
+
+METADATA_IPS = frozenset({"169.254.169.254", "169.254.170.2",
+                          "100.100.100.200", "fd00:ec2::254"})
+METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata"})
+
+
+class SsrfBlockedError(ValueError):
+    """Target resolves to a blocked (private/metadata) destination."""
+
+
+def classify_ip(ip: str) -> str | None:
+    """Return why an IP is blocked, or None if it is a public address."""
+    try:
+        addr = ipaddress.ip_address(str(ip).strip())
+    except ValueError:
+        return f"unparseable IP address {ip!r}"
+    if str(addr) in METADATA_IPS or ip in METADATA_IPS:
+        return "cloud metadata address"
+    # IPv4-mapped / 6to4 / Teredo embeddings of private IPv4.
+    embedded = getattr(addr, "ipv4_mapped", None) or getattr(addr, "sixtofour", None)
+    if embedded is not None:
+        reason = classify_ip(str(embedded))
+        if reason:
+            return f"embedded IPv4 {embedded}: {reason}"
+    if addr.is_loopback:
+        return "loopback address"
+    if addr.is_link_local:
+        return "link-local address"
+    if addr.is_multicast:
+        return "multicast address"
+    if addr.is_unspecified:
+        return "unspecified address"
+    if addr.is_reserved:
+        return "reserved address"
+    if addr.is_private or not addr.is_global:
+        return "private/non-global address"
+    return None
+
+
+def assert_public_target(host: str, addresses, *,
+                         allow_private: bool = False) -> None:
+    """Raise SsrfBlockedError for private/metadata destinations."""
+    if allow_private:
+        return
+    if host.lower() in METADATA_HOSTS or host.lower() == "localhost" \
+            or host.lower().endswith(".local"):
+        raise SsrfBlockedError(
+            f"SSRF protection: host {host!r} is local/metadata and blocked. "
+            "Fix: use --allow-private only for your own authorised "
+            "LAN/localhost target.")
+    for ip in addresses or []:
+        reason = classify_ip(ip)
+        if reason:
+            raise SsrfBlockedError(
+                f"SSRF protection: {host} resolves to {ip} ({reason}); "
+                "blocked before any request. Fix: use --allow-private "
+                "only for your own authorised LAN/localhost target.")
+
+
 # --- default network primitives (injectable for tests) ----------------------
 
 def _resolve(host: str) -> list[str]:
@@ -146,11 +214,34 @@ def _resolve(host: str) -> list[str]:
     return seen
 
 
-def _http_get(url: str, timeout: float) -> dict:
+class _SsrfRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects to private/metadata hosts (SSRF via redirect)."""
+
+    def __init__(self, allow_private: bool = False):
+        self.allow_private = allow_private
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        host = (urlparse(newurl).hostname or "").lower()
+        if not self.allow_private:
+            addresses = [host] if _is_ip(host) else _resolve(host)
+            assert_public_target(host, addresses)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _http_get(url: str, timeout: float, allow_private: bool = False) -> dict:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT},
                                  method="GET")
+    opener = urllib.request.build_opener(_SsrfRedirectHandler(allow_private))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             body = resp.read(65536)
             return {"status": resp.status, "final_url": resp.geturl(),
                     "headers": {k.lower(): v for k, v in resp.headers.items()},
@@ -189,6 +280,13 @@ def _port_open(host: str, port: int, timeout: float) -> bool:
             return True
     except OSError:
         return False
+
+
+
+def _call_http_get(http_get, url, timeout, allow_private):
+    if http_get is _http_get:
+        return http_get(url, timeout, allow_private=allow_private)
+    return http_get(url, timeout)
 
 
 # --- checks -----------------------------------------------------------------
@@ -292,6 +390,7 @@ def _check_tls(result: CheckResult, tls_get, timeout: float, now=None) -> None:
 
 
 def check_target(raw: str, *, ports: bool = False, timeout: float = 5.0,
+                 allow_private: bool = False,
                  resolve=_resolve, http_get=_http_get, tls_get=_tls_info,
                  port_open=_port_open, now=None) -> CheckResult:
     """Run safe live checks. Network primitives are injectable for tests."""
@@ -301,13 +400,25 @@ def check_target(raw: str, *, ports: bool = False, timeout: float = 5.0,
     result = CheckResult(target=target)
     add = result.findings.append
 
-    # DNS
+    # DNS + SSRF gate: resolve first, block private/metadata before
+    # any HTTP/TLS/port request is sent.
     if target.is_ip:
+        assert_public_target(target.host, [target.host],
+                             allow_private=allow_private)
         result.dns = {"host": target.host, "addresses": [target.host],
                       "note": "IP target, no DNS lookup"}
     else:
         try:
             addresses = resolve(target.host)
+        except Exception as exc:
+            result.dns = {"host": target.host, "addresses": [],
+                          "error": f"{type(exc).__name__}: {exc}"}
+            add(Finding("dns-resolves", "high", "fail", "DNS lookup failed",
+                        str(exc), "Check the hostname and DNS records."))
+            addresses = None
+        if addresses is not None:
+            assert_public_target(target.host, addresses,
+                                 allow_private=allow_private)
             result.dns = {"host": target.host, "addresses": addresses}
             if addresses:
                 add(Finding("dns-resolves", "info", "pass", "DNS resolves",
@@ -315,14 +426,24 @@ def check_target(raw: str, *, ports: bool = False, timeout: float = 5.0,
             else:
                 add(Finding("dns-resolves", "high", "fail",
                             "DNS returned no addresses", target.host))
-        except Exception as exc:
-            result.dns = {"host": target.host, "addresses": [],
-                          "error": f"{type(exc).__name__}: {exc}"}
-            add(Finding("dns-resolves", "high", "fail", "DNS lookup failed",
-                        str(exc), "Check the hostname and DNS records."))
 
     # HTTP + headers
-    http = http_get(target.url, timeout)
+    http = _call_http_get(http_get, target.url, timeout, allow_private)
+    final_host = (urlparse(http.get("final_url") or "").hostname or "").lower()
+    if final_host and final_host != target.host and not allow_private:
+        final_addrs = [final_host] if _is_ip(final_host) else None
+        if final_addrs is None:
+            try:
+                final_addrs = resolve(final_host)
+            except Exception:
+                final_addrs = []
+        try:
+            assert_public_target(final_host, final_addrs)
+        except SsrfBlockedError as exc:
+            add(Finding("ssrf-redirect", "critical", "fail",
+                        "Redirect to blocked private/metadata destination",
+                        str(exc),
+                        "Do not follow redirects to internal addresses."))
     result.http = {k: v for k, v in http.items() if k != "body_preview"}
     if http.get("status") is None:
         add(Finding("http-reachable", "high", "fail", "HTTP request failed",
@@ -352,7 +473,7 @@ def check_target(raw: str, *, ports: bool = False, timeout: float = 5.0,
                                           "/security.txt"])):
         found = None
         for path in paths:
-            resp = http_get(base + path, timeout)
+            resp = _call_http_get(http_get, base + path, timeout, allow_private)
             if resp.get("status") == 200:
                 found = path
                 break

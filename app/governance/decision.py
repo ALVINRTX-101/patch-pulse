@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 from app.execution_guard import ExecutionGuard
 from app.idempotency import make_idempotency_key
+from app.remediation.jira import validate_issue_key
 from app.rollback import build_rollback_plan
 
 # Decision statuses
@@ -46,6 +47,7 @@ class Decision:
     approval_ref: str | None = None
     idempotency_key: str = ""
     rollback_plan: dict = field(default_factory=dict)
+    approval_verification: dict = field(default_factory=dict)
 
     @property
     def may_execute(self) -> bool:
@@ -57,12 +59,20 @@ class Decision:
                 "reasons": list(self.reasons),
                 "approval_ref": self.approval_ref,
                 "idempotency_key": self.idempotency_key,
-                "rollback_plan": self.rollback_plan}
+                "rollback_plan": self.rollback_plan,
+                "approval_verification": self.approval_verification}
 
 
 def authorize_remediation(policy, vuln, settings=None,
                           context: RemediationContext | None = None,
-                          guard: ExecutionGuard | None = None) -> Decision:
+                          guard: ExecutionGuard | None = None,
+                          jira_verifier=None) -> Decision:
+    """jira_verifier(ref, vuln) -> ApprovalVerification|dict|bool.
+
+    Tier 2 execution requires a *verified* approved Jira change: fake
+    format is DENIED outright, and with no verifier (or a failed /
+    unapproved verification) execution is never authorised.
+    """
     context = context or RemediationContext.from_settings(settings)
     tier = policy.tier_for(vuln)
     guard = guard or ExecutionGuard.from_settings(settings)
@@ -90,9 +100,40 @@ def authorize_remediation(policy, vuln, settings=None,
                 AWAITING_APPROVAL,
                 reasons=("Tier 2 requires an approved Jira Standard Change; "
                          "creating a ticket is not approval",), **base)
+        format_error = validate_issue_key(
+            context.jira_approval_ref,
+            getattr(settings, "jira_project_key", None))
+        if format_error:
+            return Decision(DENIED, approval_ref=context.jira_approval_ref,
+                            reasons=(format_error,), **base)
+        if jira_verifier is None:
+            return Decision(
+                AWAITING_APPROVAL, approval_ref=context.jira_approval_ref,
+                reasons=("Tier 2 Jira approval "
+                         f"{context.jira_approval_ref} has not been verified "
+                         "against Jira; unverified references cannot "
+                         "authorise remediation",), **base)
+        try:
+            outcome = jira_verifier(context.jira_approval_ref, vuln)
+        except Exception as exc:  # fail closed
+            outcome = {"approved": False,
+                       "reasons": [f"Jira verification error: {exc}"]}
+        if hasattr(outcome, "to_dict"):
+            verification = outcome.to_dict()
+        elif isinstance(outcome, dict):
+            verification = outcome
+        else:
+            verification = {"approved": bool(outcome), "reasons": []}
+        if not verification.get("approved"):
+            reasons = tuple(verification.get("reasons") or
+                            ("Jira change is not approved",))
+            return Decision(DENIED, approval_ref=context.jira_approval_ref,
+                            reasons=reasons,
+                            approval_verification=verification, **base)
         return Decision(AUTHORIZED, approval_ref=context.jira_approval_ref,
-                        reasons=("Tier 2 approved Jira change verified by reference",),
-                        **base)
+                        reasons=tuple(verification.get("reasons") or
+                                      ("Tier 2 approved Jira change verified",)),
+                        approval_verification=verification, **base)
     # Tier 3
     if not context.cab_approval_ref:
         return Decision(AWAITING_APPROVAL,

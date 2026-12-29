@@ -13,7 +13,8 @@ Commands:
   remediate original governed remediation flow (dry-run by default)
   llm       OWASP LLM Top 10: list / show LLM01 / check text or --input file
   check     safe live web/IP check (DNS/headers/TLS/files, --ports optional;
-            requires --i-own-this; exit 2 if medium+ findings)
+            requires --i-own-this, SSRF-blocked private targets need
+            --allow-private; exit 2 if medium+ findings)
   demo      try sample data safely (no network, changes nothing)
 """
 import argparse
@@ -175,7 +176,14 @@ def cmd_remediate(args) -> int:
         settings, actor=getattr(args, "actor", None) or "operator",
         jira_approval_ref=getattr(args, "jira_approved", None),
         cab_approval_ref=getattr(args, "cab_approved", None))
-    orchestrator = RemediationOrchestrator(settings, policy, audit, context=context)
+    from app.execution_guard import ExecutionGuard
+    from app.rollback import RollbackExecutor
+    orchestrator = RemediationOrchestrator(
+        settings, policy, audit, context=context,
+        rollback_executor=RollbackExecutor(
+            dry_run=not getattr(args, "execute_rollback", False),
+            guard=ExecutionGuard.from_settings(settings)),
+        previous_version=getattr(args, "previous_version", None))
     vulnerabilities = load_vulnerabilities(args.input)
     results = [orchestrator.process(v) for v in vulnerabilities]
     print(json.dumps(results, indent=2))
@@ -262,7 +270,9 @@ def cmd_check(args) -> int:
           + (", common ports" if args.ports else "") + ". No exploitation.",
           file=sys.stderr)
     try:
-        result = check_target(args.target, ports=args.ports, timeout=args.timeout)
+        result = check_target(args.target, ports=args.ports,
+                              timeout=args.timeout,
+                              allow_private=getattr(args, "allow_private", False))
     except ValueError as exc:
         print(f"patch-pulse check: {exc}", file=sys.stderr)
         return 1
@@ -405,7 +415,8 @@ def _menu_ns(**overrides) -> argparse.Namespace:
                 output=None, llm=None, llm_only=False, no_color=False,
                 overdue_only=False, dry_run=False, llm_command="list",
                 llm_id="LLM01", text=None, target="", i_own_this=False,
-                authorized=False, ports=False, timeout=5.0, html=None)
+                authorized=False, ports=False, timeout=5.0, html=None,
+                allow_private=False)
     base.update(overrides)
     return argparse.Namespace(**base)
 
@@ -582,6 +593,11 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Approved Jira change reference (Tier 2 execution gate)")
     remediate.add_argument("--cab-approved", metavar="REF",
                            help="CAB approval reference (Tier 3 manual gate)")
+    remediate.add_argument("--execute-rollback", action="store_true",
+                           help="Really execute rollback on failure "
+                                "(default: dry-run preview only)")
+    remediate.add_argument("--previous-version", metavar="VERSION",
+                           help="Pre-change package version for rollback")
     remediate.add_argument("--actor", default="operator",
                            help="Actor recorded in audit events")
     remediate.set_defaults(func=cmd_remediate)
@@ -621,6 +637,10 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Confirm you own / are authorised to test this target (required)")
     check.add_argument("--authorized", action="store_true",
                        help="Alias for --i-own-this")
+    check.add_argument("--allow-private", action="store_true",
+                       help="Allow private/loopback/LAN targets (SSRF "
+                            "protection blocks them by default; own "
+                            "authorised targets only)")
     check.add_argument("--ports", action="store_true",
                        help="Also TCP-connect check common ports (21,22,23,80,443,3306,...)")
     check.add_argument("--timeout", type=float, default=5.0,
