@@ -1,4 +1,4 @@
-"""Patch Pulse CLI v2 (Linux-only, all-in-one).
+"""Patch Pulse CLI v2.1 (Linux-only, all-in-one).
 
 Run with no arguments for the interactive terminal menu.
 
@@ -14,6 +14,7 @@ Commands:
   llm       OWASP LLM Top 10: list / show LLM01 / check text or --input file
   check     safe live web/IP check (DNS/headers/TLS/files, --ports optional;
             requires --i-own-this; exit 2 if medium+ findings)
+  demo      try sample data safely (no network, changes nothing)
 """
 import argparse
 import dataclasses
@@ -35,9 +36,10 @@ from app.models import Vulnerability
 from app.remediation.orchestrator import RemediationOrchestrator
 from app.reporting import EXPORTERS, build_plan, build_rows, render_table, summarize
 from app.sla import parse_date
+from app.ui import banner, friendly_error, use_color
 from app.validation import validate_config, validate_vulnerabilities
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 
 def load_vulnerabilities(path: str) -> list[Vulnerability]:
@@ -144,6 +146,7 @@ def cmd_validate(args) -> int:
         config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
     except Exception as exc:
         print(f"config: cannot read {args.config}: {exc}", file=sys.stderr)
+        print("Fix: run from the patch-pulse folder, or pass --config PATH.", file=sys.stderr)
         return 1
     config_errors = validate_config(config)
     print(f"config {args.config}: " + ("OK" if not config_errors else "INVALID"))
@@ -167,7 +170,12 @@ def cmd_remediate(args) -> int:
         settings = dataclasses.replace(settings, dry_run=True)
     audit = AuditLogger(settings.audit_file)
     policy = GovernancePolicy.from_file(args.config)
-    orchestrator = RemediationOrchestrator(settings, policy, audit)
+    from app.governance.decision import RemediationContext
+    context = RemediationContext.from_settings(
+        settings, actor=getattr(args, "actor", None) or "operator",
+        jira_approval_ref=getattr(args, "jira_approved", None),
+        cab_approval_ref=getattr(args, "cab_approved", None))
+    orchestrator = RemediationOrchestrator(settings, policy, audit, context=context)
     vulnerabilities = load_vulnerabilities(args.input)
     results = [orchestrator.process(v) for v in vulnerabilities]
     print(json.dumps(results, indent=2))
@@ -180,6 +188,17 @@ def cmd_llm(args) -> int:
         risks = list_risks()
         if args.format == "json":
             print(json.dumps([r.to_dict() for r in risks], indent=2))
+        elif args.format == "html":
+            import html as _html
+            rows = "".join(f"<tr><td>{_html.escape(r.llm_id)}</td>"
+                           f"<td>{_html.escape(r.name)}</td>"
+                           f"<td>{_html.escape(r.description)}</td></tr>"
+                           for r in risks)
+            print("<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                  "<title>OWASP LLM Top 10</title></head><body>"
+                  "<h1>AI risks (OWASP LLM Top 10)</h1><table border='1'>"
+                  "<tr><th>ID</th><th>Risk</th><th>What it means</th></tr>"
+                  f"{rows}</table></body></html>")
         elif args.format == "markdown":
             print("| ID | Risk | Description |\n|---|---|---|")
             for r in risks:
@@ -193,6 +212,7 @@ def cmd_llm(args) -> int:
         if not risk:
             print(f"Unknown LLM id {args.llm_id!r} (expected LLM01-LLM10)",
                   file=sys.stderr)
+            print("Fix: run python -m app.main llm list", file=sys.stderr)
             return 1
         if args.format == "json":
             print(json.dumps(risk.to_dict(), indent=2))
@@ -235,7 +255,7 @@ def cmd_check(args) -> int:
     if not (args.i_own_this or args.authorized):
         print("WARNING: live checks send real requests to the target.\n"
               "Only check a website/IP you own or are authorised to test.\n"
-              "Re-run with --i-own-this to confirm authorisation.",
+              "Fix: re-run with --i-own-this to confirm it is yours.",
               file=sys.stderr)
         return 1
     print("Authorised safe check only: DNS, headers, TLS, robots/security.txt"
@@ -246,9 +266,16 @@ def cmd_check(args) -> int:
     except ValueError as exc:
         print(f"patch-pulse check: {exc}", file=sys.stderr)
         return 1
-    render = {"table": render_check_table, "json": render_check_json,
-              "markdown": render_check_markdown}[args.format]
-    _emit(render(result), args.output)
+    if args.format == "html":
+        import html as _html
+        body = _html.escape(render_check_markdown(result))
+        _emit("<!DOCTYPE html><html><head><meta charset='utf-8'>"
+              "<title>Patch Pulse live check</title></head><body>"
+              f"<pre>{body}</pre></body></html>\n", args.output)
+    else:
+        render = {"table": render_check_table, "json": render_check_json,
+                  "markdown": render_check_markdown}[args.format]
+        _emit(render(result), args.output)
     return exit_code_for(result)
 
 
@@ -279,6 +306,8 @@ def cmd_all(args) -> int:
             "plan": plan,
         }
         _emit(json.dumps(payload, indent=2) + "\n", args.output)
+    elif args.format == "html":
+        _emit(EXPORTERS["html"](rows, summary), args.output)
     elif args.format == "markdown":
         lines = [EXPORTERS["markdown"](rows, summary).rstrip(), "",
                  "## SLA", "",
@@ -319,15 +348,50 @@ def cmd_all(args) -> int:
     return 2 if overdue else 0
 
 
+def _repo_path(relative: str) -> Path:
+    """Find a bundled file from cwd or from the installed package location."""
+    candidates = [Path(relative), Path(__file__).resolve().parent.parent / relative]
+    return next((c for c in candidates if c.exists()), candidates[0])
+
+
+def cmd_demo(args) -> int:
+    """Safe demo on sample data: no network, nothing is changed.
+
+    Shows scan + deadlines + AI risks + fix plan in simple words.
+    Always exits 0 when the demo itself works (sample data may be late).
+    """
+    print(banner(VERSION))
+    print("\nDemo with sample data. Nothing will be changed.\n")
+    sample = _repo_path("examples/vulnerabilities.json")
+    config = _repo_path("config/config.yaml")
+    ns = _menu_ns(input=str(sample), config=str(config), format="table",
+                  no_color=not use_color())
+    print("1) Problems in the sample file:")
+    cmd_scan(ns)
+    print("\n2) Fix plan (dry-run = safe preview, changes nothing):")
+    cmd_plan(_menu_ns(input=str(sample), config=str(config), format="text"))
+    print("3) AI risks (OWASP LLM) in the AI sample file:")
+    llm_sample = _repo_path("examples/llm-vulnerabilities.json")
+    cmd_llm(_menu_ns(llm_command="check", input=str(llm_sample), format="text"))
+    if getattr(args, "html", None):
+        rows = _rows(ns)
+        _emit(EXPORTERS["html"](rows, summarize(rows)), args.html)
+        print(f"\nOpen the report in your browser: {args.html}")
+    print("\nDemo done. Next: python -m app.main   (menu)")
+    print("Your own file: python -m app.main all --input YOUR_FILE.json")
+    return 0
+
+
+
 MENU_TEXT = """\
-Patch Pulse v2 - all-in-one (Linux)
-  1  Live web/IP check
-  2  Scan file
-  3  SLA
-  4  Report
-  5  OWASP LLM
-  6  Plan
-  7  Validate
+  1  Check a website / IP (live check, own site only)
+  2  See problems in a file (scan)
+  3  What is late? (SLA deadlines)
+  4  Make a report (json/csv/markdown/html)
+  5  AI risks (OWASP LLM Top 10)
+  6  Fix plan - safe preview (dry-run plan)
+  7  Check my files are OK (validate)
+  8  Try the demo (sample data, safe)
   0  Exit"""
 
 _DEFAULT_INPUT = "examples/vulnerabilities.json"
@@ -341,7 +405,7 @@ def _menu_ns(**overrides) -> argparse.Namespace:
                 output=None, llm=None, llm_only=False, no_color=False,
                 overdue_only=False, dry_run=False, llm_command="list",
                 llm_id="LLM01", text=None, target="", i_own_this=False,
-                authorized=False, ports=False, timeout=5.0)
+                authorized=False, ports=False, timeout=5.0, html=None)
     base.update(overrides)
     return argparse.Namespace(**base)
 
@@ -379,10 +443,10 @@ def _menu_action(choice: str, input_fn):
             return globals()["cmd_sla"], _menu_ns(input=path)
         if choice == "6":
             return globals()["cmd_plan"], _menu_ns(input=path, format="text")
-        fmt = _ask(input_fn, "Report format (json/csv/markdown)", "markdown").lower()
-        if fmt not in ("json", "csv", "markdown"):
-            print(f"Unknown format {fmt!r} - using markdown.")
-            fmt = "markdown"
+        fmt = _ask(input_fn, "Report format (json/csv/markdown/html)", "html").lower()
+        if fmt not in ("json", "csv", "markdown", "html"):
+            print(f"Unknown format {fmt!r} - using html.")
+            fmt = "html"
         output = _ask(input_fn, "Output file (blank = print here)") or None
         return globals()["cmd_report"], _menu_ns(
             input=path, format=fmt, output=output)
@@ -403,20 +467,23 @@ def _menu_action(choice: str, input_fn):
     if choice == "7":
         path = _ask(input_fn, "Vulnerability JSON file", _DEFAULT_INPUT)
         return globals()["cmd_validate"], _menu_ns(input=path)
+    if choice == "8":
+        return globals()["cmd_demo"], _menu_ns(html=None)
     return None
 
 
 def run_menu(input_fn=input) -> int:
     """Interactive all-in-one menu. Loops until 0 / EOF / Ctrl-C."""
+    print(banner(VERSION))
     while True:
         print("\n" + MENU_TEXT)
         try:
-            choice = input_fn("Choose 0-7: ").strip()
+            choice = input_fn("Choose 0-8: ").strip()
             if choice == "0":
                 print("Bye.")
                 return 0
-            if choice not in ("1", "2", "3", "4", "5", "6", "7"):
-                print(f"Unknown choice {choice!r} - enter a number 0-7.")
+            if choice not in ("1", "2", "3", "4", "5", "6", "7", "8"):
+                print(f"Unknown choice {choice!r} - enter a number 0-8.")
                 continue
             action = _menu_action(choice, input_fn)
         except (EOFError, KeyboardInterrupt):
@@ -428,7 +495,7 @@ def run_menu(input_fn=input) -> int:
         try:
             code = func(args)
         except Exception as exc:  # keep the menu alive on a bad file etc.
-            print(f"patch-pulse failed: {exc}", file=sys.stderr)
+            print(friendly_error(exc), file=sys.stderr)
             continue
         if code:
             print(f"(finished with exit code {code})")
@@ -441,7 +508,7 @@ def cmd_menu(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="patch-pulse",
-        description="Patch Pulse v2 - governed vulnerability remediation CLI (Linux-only)")
+        description="Patch Pulse v2.1 - governed vulnerability remediation CLI (Linux-only)")
     parser.add_argument("--version", action="version", version=f"patch-pulse {VERSION}")
     _add_linux_flag(parser)
     # No subcommand = interactive all-in-one menu (see main()).
@@ -454,7 +521,7 @@ def build_parser() -> argparse.ArgumentParser:
     all_cmd = sub.add_parser(
         "all", help="All-in-one: scan + SLA + OWASP LLM + dry-run plan summary")
     _add_common(all_cmd)
-    all_cmd.add_argument("--format", choices=["table", "json", "markdown"],
+    all_cmd.add_argument("--format", choices=["table", "json", "markdown", "html"],
                          default="table")
     all_cmd.add_argument("--output", help="Write summary to this file instead of stdout")
     all_cmd.add_argument("--no-color", action="store_true")
@@ -466,7 +533,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--severity", choices=["critical", "high", "medium", "low", "info"])
     scan.add_argument("--environment")
     scan.add_argument("--tier", type=int, choices=[1, 2, 3])
-    scan.add_argument("--format", choices=["table", "json", "csv", "markdown"],
+    scan.add_argument("--format", choices=["table", "json", "csv", "markdown", "html"],
                       default="table")
     scan.add_argument("--output", help="Write export to this file instead of stdout")
     scan.add_argument("--llm", help="Only rows tagged with this OWASP LLM id, e.g. LLM01")
@@ -476,9 +543,9 @@ def build_parser() -> argparse.ArgumentParser:
     scan.set_defaults(func=cmd_scan)
     _add_linux_flag(scan)
 
-    report = sub.add_parser("report", help="Export JSON/CSV/Markdown report")
+    report = sub.add_parser("report", help="Export JSON/CSV/Markdown/HTML report")
     _add_common(report)
-    report.add_argument("--format", choices=["json", "csv", "markdown"], default="markdown")
+    report.add_argument("--format", choices=["json", "csv", "markdown", "html"], default="markdown")
     report.add_argument("--output", help="Output file (default: stdout)")
     report.set_defaults(func=cmd_report)
     _add_linux_flag(report)
@@ -486,7 +553,7 @@ def build_parser() -> argparse.ArgumentParser:
     sla = sub.add_parser("sla", help="SLA due dates (exit 2 if any overdue)")
     _add_common(sla)
     sla.add_argument("--overdue-only", action="store_true")
-    sla.add_argument("--format", choices=["table", "json", "csv", "markdown"],
+    sla.add_argument("--format", choices=["table", "json", "csv", "markdown", "html"],
                      default="table")
     sla.add_argument("--output")
     sla.add_argument("--no-color", action="store_true")
@@ -511,13 +578,19 @@ def build_parser() -> argparse.ArgumentParser:
     remediate.add_argument("--config", default="config/config.yaml")
     remediate.add_argument("--dry-run", action="store_true",
                            help="Force dry-run even if env enables real runs")
+    remediate.add_argument("--jira-approved", metavar="REF",
+                           help="Approved Jira change reference (Tier 2 execution gate)")
+    remediate.add_argument("--cab-approved", metavar="REF",
+                           help="CAB approval reference (Tier 3 manual gate)")
+    remediate.add_argument("--actor", default="operator",
+                           help="Actor recorded in audit events")
     remediate.set_defaults(func=cmd_remediate)
     _add_linux_flag(remediate)
 
     llm = sub.add_parser("llm", help="OWASP LLM Top 10 (LLM01-LLM10)")
     llm_sub = llm.add_subparsers(dest="llm_command", required=True)
     llm_list = llm_sub.add_parser("list", help="List LLM01-LLM10")
-    llm_list.add_argument("--format", choices=["table", "json", "markdown"],
+    llm_list.add_argument("--format", choices=["table", "json", "markdown", "html"],
                           default="table")
     llm_list.set_defaults(func=cmd_llm)
     _add_linux_flag(llm_list)
@@ -534,6 +607,13 @@ def build_parser() -> argparse.ArgumentParser:
     llm_check.set_defaults(func=cmd_llm)
     _add_linux_flag(llm_check)
 
+    demo = sub.add_parser(
+        "demo", help="Try sample data safely (no network, changes nothing)")
+    demo.add_argument("--html", metavar="FILE",
+                      help="Also save an HTML report to this file")
+    demo.set_defaults(func=cmd_demo)
+    _add_linux_flag(demo)
+
     check = sub.add_parser(
         "check", help="Safe live web/IP check (authorised targets only)")
     check.add_argument("target", help="URL, host, host:port, or IP to check")
@@ -545,7 +625,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Also TCP-connect check common ports (21,22,23,80,443,3306,...)")
     check.add_argument("--timeout", type=float, default=5.0,
                        help="Per-request timeout seconds (0.1-30, default 5)")
-    check.add_argument("--format", choices=["table", "json", "markdown"],
+    check.add_argument("--format", choices=["table", "json", "markdown", "html"],
                        default="table")
     check.add_argument("--output", help="Write result to this file instead of stdout")
     check.set_defaults(func=cmd_check)
@@ -565,7 +645,7 @@ def main(argv: list[str] | None = None) -> int:
             return run_menu()
         return args.func(args)
     except Exception as exc:
-        print(f"patch-pulse failed: {exc}", file=sys.stderr)
+        print(friendly_error(exc), file=sys.stderr)
         return 1
 
 

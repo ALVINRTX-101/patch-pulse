@@ -6,6 +6,7 @@ SLA result and the planned (never executed here) remediation action.
 from __future__ import annotations
 
 import csv
+import html
 import io
 import json
 from collections import Counter
@@ -110,6 +111,9 @@ def build_plan(rows: list[dict]) -> list[dict]:
             "llm_risk": r.get("llm_risk", ""),
             "gate": gate,
             "steps": steps,
+            "rollback_steps": [
+                f"Restore {r['package']} on {r['asset']} to pre-change version",
+                "Restart affected service, re-verify, notify approver"],
             "dry_run": True,
         })
     return plan
@@ -151,8 +155,58 @@ def export_markdown(rows: list[dict], summary: dict | None = None,
     return "\n".join(lines) + "\n"
 
 
+def export_html(rows: list[dict], summary: dict | None = None,
+                title: str = "Patch Pulse Report") -> str:
+    """Standalone HTML report (inline CSS, no scripts, all values escaped).
+
+    Open it in any browser - no server or internet needed.
+    """
+    summary = summary or summarize(rows)
+    esc = lambda v: html.escape("" if v is None else str(v))
+    status_label = {"overdue": "Late (overdue)", "due-soon": "Due soon",
+                    "ok": "On time", "unknown": "No date given"}
+    cards = "".join(
+        f'<div class="card"><b>{esc(value)}</b><span>{esc(label)}</span></div>'
+        for label, value in (("Problems found", summary["total"]),
+                             ("Late (overdue)", summary["overdue"]),
+                             ("AI risks tagged", summary["llm_tagged"])))
+    head = "".join(f"<th>{esc(f.replace('_', ' '))}</th>" for f in ROW_FIELDS)
+    body = ""
+    for r in rows:
+        cells = ""
+        for f in ROW_FIELDS:
+            value = status_label.get(r.get(f), r.get(f)) if f == "sla_status" else r.get(f)
+            cells += f"<td>{esc(value)}</td>"
+        body += f'<tr class="{esc(r.get("sla_status", ""))}">{cells}</tr>\n'
+    if not rows:
+        body = f'<tr><td colspan="{len(ROW_FIELDS)}">No problems found. Good!</td></tr>'
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(title)}</title><style>
+body{{font-family:system-ui,Arial,sans-serif;margin:2rem;color:#1a1a1a;background:#fafafa}}
+h1{{color:#0b6e4f}} .cards{{display:flex;gap:1rem;flex-wrap:wrap;margin:1rem 0}}
+.card{{background:#fff;border:1px solid #ddd;border-radius:10px;padding:1rem 1.4rem;text-align:center}}
+.card b{{display:block;font-size:1.8rem}} .card span{{color:#555}}
+table{{border-collapse:collapse;background:#fff;width:100%;font-size:.9rem}}
+th,td{{border:1px solid #ddd;padding:.45rem .6rem;text-align:left}}
+th{{background:#0b6e4f;color:#fff}} tr.overdue{{background:#fde8e8}}
+tr.due-soon{{background:#fff4d6}} tr.ok{{background:#e8f7ee}}
+footer{{color:#666;margin-top:1rem;font-size:.85rem}}
+</style></head><body>
+<h1>{esc(title)}</h1>
+<p>Problems found, fix deadlines (SLA), and the safe fix plan tier for each one.
+Red = late, yellow = due soon, green = on time.</p>
+<div class="cards">{cards}</div>
+<table><thead><tr>{head}</tr></thead><tbody>
+{body}</tbody></table>
+<footer>Made by Patch Pulse. Dry-run = safe preview, nothing was changed.</footer>
+</body></html>
+"""
+
+
 EXPORTERS = {"json": export_json, "csv": lambda rows, summary=None: export_csv(rows),
-             "markdown": export_markdown}
+             "markdown": export_markdown, "html": export_html}
 
 
 def render_table(rows: list[dict], color: bool = True) -> str:

@@ -18,9 +18,10 @@ def feed(answers):
 
 
 def test_menu_text_lists_all_options():
-    for label in ("1  Live web/IP check", "2  Scan file", "3  SLA",
-                  "4  Report", "5  OWASP LLM", "6  Plan", "7  Validate",
-                  "0  Exit"):
+    for label in ("1  Check a website / IP", "2  See problems in a file",
+                  "3  What is late?", "4  Make a report", "5  AI risks",
+                  "6  Fix plan", "7  Check my files are OK",
+                  "8  Try the demo", "0  Exit"):
         assert label in MENU_TEXT
 
 
@@ -88,7 +89,7 @@ def test_menu_survives_action_error(monkeypatch, capsys):
 
     monkeypatch.setattr(main_mod, "cmd_scan", boom)
     assert run_menu(feed(["2", "nope.json", "0"])) == 0
-    assert "bad file" in capsys.readouterr().err
+    assert "bad file" in capsys.readouterr().err  # friendly error keeps detail
 
 
 def test_no_args_opens_menu(monkeypatch):

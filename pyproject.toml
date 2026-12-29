@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "patch-pulse"
-version = "2.0.0"
+version = "2.1.0"
 description = "Governed automated vulnerability remediation platform (Linux-only)"
 classifiers = ["Operating System :: POSIX :: Linux"]
 requires-python = ">=3.10"

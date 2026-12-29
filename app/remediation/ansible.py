@@ -1,6 +1,8 @@
 import subprocess
 from pathlib import Path
 
+from app.execution_guard import ExecutionGuard
+
 
 class AnsibleRunner:
     def __init__(self, timeout: int, dry_run: bool):
@@ -15,6 +17,7 @@ class AnsibleRunner:
             "--extra-vars", self._extra_vars(extra_vars),
         ]
 
+        command = ExecutionGuard.assert_argument_list(command)
         if self.dry_run:
             return {"success": True, "dry_run": True, "command": command}
 
@@ -24,6 +27,7 @@ class AnsibleRunner:
             text=True,
             timeout=self.timeout,
             check=False,
+            shell=False,
         )
         return {
             "success": completed.returncode == 0,

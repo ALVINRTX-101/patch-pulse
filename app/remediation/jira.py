@@ -10,9 +10,10 @@ class JiraClient:
         self.issue_type = issue_type
         self.timeout = timeout
 
-    def create_standard_change(self, vuln) -> dict:
+    def create_standard_change(self, vuln, idempotency_key: str | None = None) -> dict:
         if not all([self.base_url, self.token, self.email]):
-            raise RuntimeError("Jira configuration is incomplete")
+            raise RuntimeError("Jira configuration is incomplete: set JIRA_BASE_URL, "
+                               "JIRA_API_TOKEN and JIRA_USER_EMAIL")
 
         url = f"{self.base_url}/rest/api/2/issue"
         payload = {
@@ -25,6 +26,8 @@ class JiraClient:
                     f"Target version: {vuln.fixed_version}\nSeverity: {vuln.severity}"
                 ),
                 "issuetype": {"name": self.issue_type},
+                **({"labels": [f"patch-pulse-{idempotency_key}"]}
+                   if idempotency_key else {}),
             }
         }
         response = requests.post(

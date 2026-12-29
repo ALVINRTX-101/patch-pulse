@@ -1,14 +1,46 @@
-# patch-pulse v2 (Linux-only)
+# patch-pulse v2.1 (Linux-only)
 
 Production-oriented **Linux** vulnerability remediation orchestration platform with a 3-Tier Governance Policy.
 
-> **Linux exclusive:** Patch Pulse v2 runs only on Linux
+> **Linux exclusive:** Patch Pulse v2.1 runs only on Linux
 > (`sys.platform` starting with `linux`) — a Linux host/VM, the provided
 > Linux Docker image, or WSL2. On Windows/macOS/other platforms the CLI
 > exits immediately with a clear error. `--allow-non-linux` exists only
 > for tests/development and is not supported for remediation.
 > Remediation targets Linux hosts via `ansible/patch_linux.yml` only;
 > there is no Windows playbook.
+
+## Start here (easy)
+
+Full power stays: every command, flag, governance gate, and safety check
+from v2/v2.1 is still here. This layer only makes it easier to start.
+
+```bash
+./install.sh                 # one command: venv + packages + .env
+. .venv/bin/activate
+python -m app.main demo      # sample data, safe, changes nothing
+python -m app.main           # colour menu (NO_COLOR=1 turns colour off)
+```
+
+Make a report you can open in a browser:
+
+```bash
+python -m app.main report --input examples/vulnerabilities.json --format html --output report.html
+python -m app.main demo --html demo-report.html
+```
+
+Simple words:
+
+| Word | Means |
+|---|---|
+| SLA | deadline to fix a problem |
+| Tier 1 / 2 / 3 | low-risk auto fix / needs approved Jira change / needs manual CAB approval |
+| dry-run | safe preview - shows the plan, changes nothing |
+| OWASP LLM | top 10 risks for AI / chatbot apps |
+| overdue | late - past the fix deadline |
+
+Errors now say what went wrong and a `Fix:` next step, e.g.
+`File not found: nope.json` -> check the path or run the demo.
 
 ## Governance
 
@@ -64,13 +96,59 @@ python -m app.main remediate --input examples/vulnerabilities.json
 ```
 
 
+## What's new in v2.1 (architecture)
+
+Same CLI, stronger internals. The CLI never executes Ansible/Jira
+directly and never decides authorisation itself:
+
+- **Central governance** (`app/governance/decision.py`):
+  `authorize_remediation()` returns a structured `Decision`
+  (`DRY_RUN` / `AUTHORIZED` / `AWAITING_APPROVAL` / `MANUAL_GATE` /
+  `DENIED`, tier, reasons, approval ref, idempotency key, rollback plan).
+  Creating a Jira ticket is not approval — Tier 2 execution needs
+  `--jira-approved REF`; Tier 3 needs `--cab-approved REF` and even then
+  only reaches a manual execution gate (never auto-executed).
+- **State machine** (`app/state_machine.py`): DISCOVERED → CLASSIFIED →
+  PLANNED / AWAITING_APPROVAL → AUTHORIZED → EXECUTING → VERIFYING →
+  COMPLETED, plus REJECTED / FAILED / VERIFICATION_FAILED /
+  ROLLBACK_REQUIRED / CANCELLED. Invalid transitions raise.
+- **Execution guard** (`app/execution_guard.py`): environment allowlist,
+  production disabled by default, playbook/inventory allowlists, shell
+  metacharacters in JSON values rejected, argv-list commands only
+  (`shell=False`).
+- **Verification** (`app/verification.py`): Ansible exit 0 is not proof;
+  COMPLETED only after verification passes. Failure →
+  VERIFICATION_FAILED → ROLLBACK_REQUIRED.
+- **Rollback plan** (`app/rollback.py`): defined before execution,
+  included in every decision/plan/result.
+- **Idempotency** (`app/idempotency.py`): stable key per remediation;
+  duplicate requests return the first result without re-executing or
+  re-creating a Jira change (key sent as a Jira label).
+- **Tamper-evident audit** (`app/audit/logger.py`): structured JSONL
+  events with `event_id`, UTC timestamp, `correlation_id`, approval refs,
+  recursive secret redaction, and a SHA-256 hash chain
+  (`prev_hash`/`hash`); `verify_chain(path)` detects edits/deletions.
+  Ship the log to protected/remote storage in production.
+- Retries: transient exceptions and read-only verification only — a
+  failed Ansible run is inspected (FAILED), not blindly repeated.
+
+```bash
+python -m app.main remediate --input examples/vulnerabilities.json --dry-run
+PATCH_PULSE_DRY_RUN=false python -m app.main remediate --input vulns.json --jira-approved SEC-123 --actor rtx
+PATCH_PULSE_DRY_RUN=false python -m app.main remediate --input vulns.json --cab-approved CAB-42
+python -m app.main --version   # patch-pulse 2.1.0
+```
+
+
 ## What's new in v2 (CLI)
 
 Feature-rich CLI, stdlib + existing deps only (requests, PyYAML). No dashboard.
 
 **All-in-one:** run with no arguments (or `menu`) for the interactive
 Linux terminal menu — 1 Live web/IP check, 2 Scan file, 3 SLA,
-4 Report, 5 OWASP LLM, 6 Plan, 7 Validate, 0 Exit. It loops until you
+4 Make a report, 5 AI risks (OWASP LLM), 6 Fix plan (safe preview),
+7 Check my files, 8 Try the demo, 0 Exit. Colour banner on a terminal;
+`NO_COLOR=1` disables colour. It loops until you
 exit; prompts default to `examples/vulnerabilities.json`. The live check
 still asks you to confirm you own / are authorised to test the target.
 
@@ -91,12 +169,13 @@ SLA-overdue (same convention as `sla`), else 0. Plan is dry-run only.
 | `menu` (or no args) | Interactive all-in-one menu: live check / scan / SLA / report / OWASP LLM / plan / validate |
 | `all` | Scan + SLA + OWASP LLM + dry-run plan summary. Formats: `table` (default), `json`, `markdown`. Exit 2 if overdue |
 | `scan` | Classify by tier + SLA, summary table. Filters: `--severity`, `--environment`, `--tier`. Formats: `table` (default, colour), `json`, `csv`, `markdown` |
-| `report` | Export a report: `--format json\|csv\|markdown`, `--output file` |
+| `report` | Export a report: `--format json\|csv\|markdown\|html`, `--output file` |
 | `sla` | SLA due dates, most urgent first. `--overdue-only`. **Exit code 2 if any overdue** (CI-friendly) |
 | `plan` | Dry-run remediation plan per tier with gates/steps. Executes nothing. `--format text\|json` |
 | `validate` | Validate `config.yaml` and optionally an input file, with clear error list |
 | `remediate` | Original governed flow (dry-run by default; `--dry-run` forces it) |
 | `llm` | OWASP LLM Top 10: `llm list`, `llm show LLM01`, `llm check "text"` / `--input file` (exit 2 if tagged) |
+| `demo` | Sample-data demo (no network, changes nothing). `--html FILE` also saves an HTML report |
 | `check` | Safe live web/IP check: DNS, HTTP security headers, TLS expiry, robots.txt/security.txt, optional `--ports`. Requires `--i-own-this`. Exit 2 if medium+ findings |
 
 ```bash
@@ -106,6 +185,8 @@ python -m app.main sla      --input examples/vulnerabilities.json --overdue-only
 python -m app.main plan     --input examples/vulnerabilities.json
 python -m app.main report   --input examples/vulnerabilities.json --format markdown --output report.md
 python -m app.main report   --input examples/vulnerabilities.json --format csv --output report.csv
+python -m app.main report   --input examples/vulnerabilities.json --format html --output report.html
+python -m app.main demo
 python -m app.main validate --input examples/vulnerabilities.json
 python -m app.main --version
 ```
