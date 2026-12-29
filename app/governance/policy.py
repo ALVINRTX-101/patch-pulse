@@ -10,7 +10,12 @@ class GovernancePolicy:
     @classmethod
     def from_file(cls, path: str) -> "GovernancePolicy":
         with open(path, encoding="utf-8") as fh:
-            return cls(yaml.safe_load(fh) or {})
+            config = yaml.safe_load(fh) or {}
+        from app.validation import validate_config
+        errors = validate_config(config)
+        if errors:
+            raise ValueError("Invalid config: " + "; ".join(errors))
+        return cls(config)
 
     def tier_for(self, vuln: Vulnerability) -> int:
         gov = self.config["governance"]

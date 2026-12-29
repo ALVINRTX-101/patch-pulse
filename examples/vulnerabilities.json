@@ -7,7 +7,8 @@
     "asset_class": "application-server",
     "package": "openssl",
     "fixed_version": "3.0.18",
-    "description": "Example development vulnerability"
+    "description": "Example development vulnerability",
+    "discovered_at": "2026-12-20"
   },
   {
     "vulnerability_id": "CVE-2026-0002",
@@ -17,7 +18,8 @@
     "asset_class": "application-server",
     "package": "curl",
     "fixed_version": "8.16.0",
-    "description": "Example standard-change vulnerability"
+    "description": "Example standard-change vulnerability",
+    "discovered_at": "2026-12-10"
   },
   {
     "vulnerability_id": "CVE-2026-0003",
@@ -27,6 +29,7 @@
     "asset_class": "domain-controller",
     "package": "example-package",
     "fixed_version": "9.9.9",
-    "description": "Example critical infrastructure vulnerability"
+    "description": "Example critical infrastructure vulnerability",
+    "discovered_at": "2026-12-25"
   }
 ]

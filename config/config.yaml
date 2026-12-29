@@ -27,3 +27,11 @@ severity:
 remediation:
   default_playbook: ansible/patch_linux.yml
   verification_timeout_seconds: 300
+
+# v2: days from discovery to remediation, per severity
+sla:
+  critical: 7
+  high: 14
+  medium: 30
+  low: 90
+  info: 180

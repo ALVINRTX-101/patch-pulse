@@ -11,6 +11,9 @@ class Vulnerability:
     package: str
     fixed_version: str
     description: str = ""
+    discovered_at: str = ""  # ISO date YYYY-MM-DD, optional (v2 SLA)
+    title: str = ""  # optional human title (LLM keyword tagging)
+    llm_id: str = ""  # optional OWASP LLM id, e.g. LLM01
 
     @classmethod
     def from_dict(cls, item: dict) -> "Vulnerability":
@@ -31,4 +34,7 @@ class Vulnerability:
             package=str(item["package"]),
             fixed_version=str(item["fixed_version"]),
             description=str(item.get("description", "")),
+            discovered_at=str(item.get("discovered_at", "") or ""),
+            title=str(item.get("title", "") or ""),
+            llm_id=str(item.get("llm_id", "") or ""),
         )
